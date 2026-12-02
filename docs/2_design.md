@@ -107,3 +107,175 @@ C4Component
 * **JWT Auth & RBAC Guard** ([C4 Component](#diagram-level3)) гарантує перевірку прав доступу перед створенням сесії відповідно до [SRS-FUN-05](./srs.md#srs-fun-05).
 * **Session Orchestration Service** ([C4 Component](#diagram-level3)) ізолює доменну логіку маршрутизації SDP-пакетів через інверсію залежностей (`ISessionRepository`) згідно з [ADR-001](./adr/0001-choice-of-technology.md).
 * **Global Exception & Telemetry Handler** ([C4 Component](#diagram-level3)) забезпечує експорт метрик продуктивності для виконання [SRS-FUN-06](./srs.md#srs-fun-06) та контролю лімітів [SRS-NFR-PERF-01](./srs.md#srs-nfr-perf-01).
+
+---
+
+## 2.4. Проєктування та моделювання баз даних
+
+Шар збереження даних реалізовано на базі реляційної СКБД **PostgreSQL 16** (3NF) та In-Memory сховища **Redis 7** для станів WebRTC-сесій (відповідно до вимог [SRS-FUN-06](./srs.md#srs-fun-06) та [SRS-NFR-PERF-01](./srs.md#srs-nfr-perf-01)).
+
+```mermaid
+erDiagram
+    USERS ||--o{ DEVICES : "адмініструє (1:M)"
+    USERS ||--o{ REMOTE_SESSIONS : "ініціює (1:M)"
+    DEVICES ||--o{ REMOTE_SESSIONS : "приймає (1:M)"
+    DEVICES ||--o{ SMS_TRIGGERS : "отримує (1:M)"
+    REMOTE_SESSIONS ||--o{ SESSION_AUDIT_LOGS : "фіксує події (1:M)"
+
+    USERS {
+        uuid user_id PK
+        varchar_120 email UK
+        varchar_32 role
+        boolean is_active
+        timestamptz created_at
+        timestamptz updated_at
+        timestamptz deleted_at
+    }
+
+    DEVICES {
+        uuid device_id PK
+        uuid owner_user_id FK
+        varchar_64 device_name
+        varchar_20 phone_number UK
+        varchar_64 fcm_token
+        boolean accessibility_enabled
+        boolean projection_granted
+        timestamptz last_seen_at
+        timestamptz created_at
+        timestamptz deleted_at
+    }
+
+    REMOTE_SESSIONS {
+        uuid session_id PK
+        uuid operator_id FK
+        uuid device_id FK
+        varchar_24 status
+        varchar_16 connection_mode
+        int avg_latency_ms
+        int version
+        timestamptz started_at
+        timestamptz ended_at
+    }
+
+    SMS_TRIGGERS {
+        uuid trigger_id PK
+        uuid device_id FK
+        varchar_32 command_type
+        text encrypted_payload
+        varchar_64 nonce_iv
+        varchar_24 delivery_status
+        int retry_count
+        timestamptz created_at
+        timestamptz expires_at
+    }
+
+    SESSION_AUDIT_LOGS {
+        uuid log_id PK
+        uuid session_id FK
+        varchar_48 event_code
+        inet client_ip
+        jsonb metadata
+        timestamptz recorded_at
+    }
+```
+
+### План індексування
+* **B-Tree індекси:** `idx_users_email`, `idx_devices_phone_e164` для швидкого пошуку під час вхідних SMS-подій.
+* **Partial Index:** `idx_sessions_device_status` для активних сеансів (`PENDING`, `ACTIVE`, `RECONNECTING`).
+* **GIN Index:** `idx_audit_metadata_gin` для JSONB-атрибутів журналу аудиту.
+
+---
+
+## 2.5. Специфікація міжсервісних контрактів (API)
+
+Деталізовану специфікацію ендпоінтів взаємодії клієнтів та **API Gateway** у форматі **OpenAPI 3.0.3** (автентифікація JWT Bearer, валідація полів та обробка статусів `400/401/404/429/502`) зафіксовано у файлі [openapi.yaml](./api/openapi.yaml). Контракт реалізує функціональні вимоги [SRS-FUN-01](./srs.md#srs-fun-01), [SRS-FUN-04](./srs.md#srs-fun-04) та [SRS-FUN-05](./srs.md#srs-fun-05).
+
+---
+
+## 2.6. Моделювання логіки критичних вузлів
+
+### Алгоритм 1. Дешифрування та виконання аварійного SMS-тригера (Android Client)
+
+```mermaid
+graph TD
+    Start(["Початок: Отримання вхідного SMS"]) --> ReadInput[/"Ввід: SMS_List, MaxRetries := 3, SecretKey"/]
+    ReadInput --> InitIdx["j := 0, TriggerFound := FALSE"]
+    InitIdx --> LoopCheck{"j < Length(SMS_List) AND NOT TriggerFound"}
+    LoopCheck -- "Ні" --> EndDiscard(["Кінець: Ігнорування звичайного SMS"])
+    LoopCheck -- "Так" --> PrefixCheck{"StartsWith(SMS_List[j].body, 'DSNC:')"}
+    PrefixCheck -- "Ні" --> IncJ["j := j + 1"]
+    IncJ --> LoopCheck
+    PrefixCheck -- "Так" --> Decrypt["Payload := DecryptAES256GCM(SMS_List[j], SecretKey)"]
+    Decrypt --> AuthCheck{"Payload != NULL AND CurrentTime <= Payload.expires_at"}
+    AuthCheck -- "Ні" --> LogSec["AuditEvent := 'INVALID_OR_EXPIRED_TRIGGER'"]
+    LogSec --> EndErr(["Кінець: Відхилення тригера"])
+    AuthCheck -- "Так" --> TriggerSet["TriggerFound := TRUE, attempt := 1, Connected := FALSE"]
+    TriggerSet --> ReconnectLoop{"attempt <= MaxRetries AND NOT Connected"}
+    ReconnectLoop -- "Так" --> InitWs["Status := ConnectWebSocket(Payload.session_id)"]
+    InitWs --> ConnOk{"Status = 'ACTIVE'"}
+    ConnOk -- "Так" --> SetOk["Connected := TRUE, Session.status := 'ACTIVE'"]
+    SetOk --> EndSuccess(["Кінець: Канал керування відновлено"])
+    ConnOk -- "Ні" --> WaitBackoff["Wait(2 ^ attempt * 1000 ms), attempt := attempt + 1"]
+    WaitBackoff --> ReconnectLoop
+    ReconnectLoop -- "Ні" --> SetFail["Session.status := 'FAILED'"]
+    SetFail --> EndErr
+```
+
+### Алгоритм 2. Оркестрація WebRTC-сесії та маршрутизація ICE-кандидатів (Signaling Server)
+
+```mermaid
+graph TD
+    Start(["Початок: Запит узгодження WebRTC"]) --> InputData[/"Ввід: session_id, SDP_Offer, Candidates[], TimeoutMs := 5000"/]
+    InputData --> FetchRedis["Session := RedisGet('session:' + session_id)"]
+    FetchRedis --> ValidSession{"Session != NULL AND (Session.status = 'PENDING' OR Session.status = 'RECONNECTING')"}
+    ValidSession -- "Ні" --> ErrResp[/"Вивід: ErrorCode := 'SESSION_UNAVAILABLE'"/]
+    ErrResp --> EndStop(["Кінець"])
+    ValidSession -- "Так" --> InitIce["i := 0, ValidCount := 0"]
+    InitIce --> IceLoop{"i < Length(Candidates)"}
+    IceLoop -- "Так" --> CheckCand{"Candidates[i].ip != NULL AND Candidates[i].port > 0"}
+    CheckCand -- "Так" --> AppendCand["RedisPushICE(session_id, Candidates[i]), ValidCount := ValidCount + 1"]
+    CheckCand -- "Ні" --> SkipCand["Skip(Candidates[i])"]
+    AppendCand --> NextI["i := i + 1"]
+    SkipCand --> NextI
+    NextI --> IceLoop
+    IceLoop -- "Ні" --> CheckP2P{"ValidCount > 0 AND ElapsedTime <= TimeoutMs"}
+    CheckP2P -- "Так" --> SetP2P["Session.connection_mode := 'P2P_DIRECT', Session.status := 'ACTIVE'"]
+    CheckP2P -- "Ні" --> SetTurn["Session.connection_mode := 'TURN_RELAY', Session.status := 'ACTIVE'"]
+    SetP2P --> SaveState["RedisSave(Session), DbSyncAsync(Session)"]
+    SetTurn --> SaveState
+    SaveState --> OutOk[/"Вивід: Session.status, Session.connection_mode"/]
+    OutOk --> EndStop
+```
+
+### Алгоритм 3. Валідація та виконання керуючих жестів (Android Accessibility API)
+
+```mermaid
+graph TD
+    Start(["Початок: Отримання пакета жесту"]) --> InGesture[/"Ввід: Points[], ScreenW, ScreenH, IsServiceBound"/]
+    InGesture --> CheckPre{"IsServiceBound = TRUE AND Length(Points) > 0"}
+    CheckPre -- "Ні" --> OutErr[/"Вивід: AckStatus := 'ACCESSIBILITY_DENIED'"/]
+    OutErr --> EndNode(["Кінець"])
+    CheckPre -- "Так" --> InitK["k := 0, IsBoundsValid := TRUE"]
+    InitK --> BoundsLoop{"k < Length(Points) AND IsBoundsValid"}
+    BoundsLoop -- "Так" --> CheckCoord{"Points[k].x >= 0 AND Points[k].x <= ScreenW AND Points[k].y >= 0 AND Points[k].y <= ScreenH"}
+    CheckCoord -- "Так" --> IncK["k := k + 1"]
+    IncK --> BoundsLoop
+    CheckCoord -- "Ні" --> InvalidBounds["IsBoundsValid := FALSE"]
+    InvalidBounds --> BoundsLoop
+    BoundsLoop -- "Ні" --> FinalCheck{"IsBoundsValid = TRUE"}
+    FinalCheck -- "Ні" --> OutBoundsErr[/"Вивід: AckStatus := 'OUT_OF_BOUNDS'"/]
+    OutBoundsErr --> EndNode
+    FinalCheck -- "Так" --> BuildPath["GesturePath := BuildStroke(Points)"]
+    BuildPath --> Dispatch["ExecResult := DispatchGesture(GesturePath)"]
+    Dispatch --> OutAck[/"Вивід: AckStatus := ExecResult"/]
+    OutAck --> EndNode
+```
+
+---
+
+## 2.7. Інтеграційний аудит та верифікація цілісності доменів
+
+### Production Readiness Report
+1. **API-to-Database Alignment:** Усі атрибути специфікації [openapi.yaml](./api/openapi.yaml) (`device_id`, `phone_number`, `status`, `connection_mode`, `delivery_status`, `expires_at`) повністю відповідають типам даних та обмеженням таблиць PostgreSQL 16 (`DEVICES`, `REMOTE_SESSIONS`, `SMS_TRIGGERS`).
+2. **Logic-to-API/Data Alignment:** Стан сесій (`PENDING`, `ACTIVE`, `RECONNECTING`, `CLOSED`, `FAILED`) та режими передачі (`P2P_DIRECT`, `TURN_RELAY`), що обробляються у критичних алгоритмах, уніфіковані з контрактом API та схемою БД.
+3. **Висновок:** Конфлікти інтеграції відсутні. Архітектурна документація Розділу 2 готова до переходу на етап реалізації коду (базується на [ADR-001](./adr/0001-choice-of-technology.md)).
