@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Desnytsia Remote Administration API
-  version: 1.0.0
+  version: 1.1.0
   description: Міжсервісний контракт взаємодії клієнтів та API Gateway системи «Десниця».
 servers:
   - url: https://api.desnytsia.internal/api/v1
@@ -37,6 +37,26 @@ paths:
         '429':
           $ref: '#/components/responses/RateLimitError'
 
+    get:
+      summary: Отримання пагінованого списку пристроїв поточного оператора
+      operationId: listOperatorDevices
+      tags:
+        - Devices
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200':
+          description: Список пристроїв оператора
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedDeviceListResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '429':
+          $ref: '#/components/responses/RateLimitError'
+
   /sessions:
     post:
       summary: Ініціалізація сеансу віддаленого адміністрування
@@ -51,7 +71,7 @@ paths:
               $ref: '#/components/schemas/CreateSessionRequest'
       responses:
         '201':
-          description: Сесію створено, повернуто токен підключення до Signaling Server
+          description: Сесію створено, повернуто параметри підключення до Signaling Server
           content:
             application/json:
               schema:
@@ -62,8 +82,39 @@ paths:
           $ref: '#/components/responses/UnauthorizedError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
         '429':
           $ref: '#/components/responses/RateLimitError'
+
+  /sessions/{session_id}/logs:
+    get:
+      summary: Вибірка пагінованого журналу подій сесії (BOLA/IDOR protected)
+      operationId: listSessionAuditLogs
+      tags:
+        - Sessions
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200':
+          description: Пагінований журнал аудиту сесії
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedAuditLogResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
 
   /devices/{device_id}/sms-triggers:
     post:
@@ -113,6 +164,25 @@ components:
       scheme: bearer
       bearerFormat: JWT
 
+  parameters:
+    PageParam:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    LimitParam:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 50
+        default: 20
+
   schemas:
     SessionStatus:
       type: string
@@ -128,6 +198,7 @@ components:
 
     DeviceRegistrationRequest:
       type: object
+      additionalProperties: false
       required: [device_name, phone_number, fcm_token, accessibility_enabled, projection_granted]
       properties:
         device_name:
@@ -170,8 +241,24 @@ components:
           type: string
           format: date-time
 
+    PaginatedDeviceListResponse:
+      type: object
+      required: [items, page, limit, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeviceResponse'
+        page:
+          type: integer
+        limit:
+          type: integer
+        total:
+          type: integer
+
     CreateSessionRequest:
       type: object
+      additionalProperties: false
       required: [device_id, preferred_mode]
       properties:
         device_id:
@@ -208,8 +295,40 @@ components:
           type: string
           format: date-time
 
+    AuditLogItem:
+      type: object
+      required: [log_id, session_id, event_code, recorded_at]
+      properties:
+        log_id:
+          type: string
+          format: uuid
+        session_id:
+          type: string
+          format: uuid
+        event_code:
+          type: string
+        recorded_at:
+          type: string
+          format: date-time
+
+    PaginatedAuditLogResponse:
+      type: object
+      required: [items, page, limit, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditLogItem'
+        page:
+          type: integer
+        limit:
+          type: integer
+        total:
+          type: integer
+
     SmsTriggerRequest:
       type: object
+      additionalProperties: false
       required: [command_type, ttl_seconds]
       properties:
         command_type:
@@ -267,14 +386,26 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+    ForbiddenError:
+      description: Доступ до чужого об'єкта заборонено (BOLA/IDOR Guard)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     NotFoundError:
       description: Цільовий ресурс не знайдено
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+    ConflictError:
+      description: Конфлікт стану пристрою або відсутні системні дозволи Android
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     RateLimitError:
-      description: Перевищено ліміт запитів (Rate Limiting > 500 RPS)
+      description: Перевищено ліміт запитів (Rate Limiting)
       content:
         application/json:
           schema:
