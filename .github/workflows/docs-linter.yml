@@ -1,0 +1,27 @@
+name: Docs-as-Code Quality Gate
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'docs/**'
+      - '.markdownlint.json'
+      - '.github/workflows/docs-linter.yml'
+  push:
+    branches:
+      - feature/chapter2-architecture
+
+jobs:
+  markdown-lint:
+    name: Validate Markdown Formatting & Structure
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run markdownlint-cli2 on /docs
+        uses: DavidAnson/markdownlint-cli2-action@v25
+        with:
+          config: '.markdownlint.json'
+          globs: 'docs/**/*.md'
