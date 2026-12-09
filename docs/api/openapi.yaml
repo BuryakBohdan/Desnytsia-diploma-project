@@ -1,0 +1,281 @@
+openapi: 3.0.3
+info:
+  title: Desnytsia Remote Administration API
+  version: 1.0.0
+  description: Міжсервісний контракт взаємодії клієнтів та API Gateway системи «Десниця».
+servers:
+  - url: https://api.desnytsia.internal/api/v1
+    description: Production API Gateway (TLS 1.3)
+
+security:
+  - BearerAuth: []
+
+paths:
+  /devices:
+    post:
+      summary: Реєстрація або оновлення параметрів Android-пристрою
+      operationId: registerDevice
+      tags:
+        - Devices
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceRegistrationRequest'
+      responses:
+        '201':
+          description: Пристрій успішно зареєстровано
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '429':
+          $ref: '#/components/responses/RateLimitError'
+
+  /sessions:
+    post:
+      summary: Ініціалізація сеансу віддаленого адміністрування
+      operationId: createRemoteSession
+      tags:
+        - Sessions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSessionRequest'
+      responses:
+        '201':
+          description: Сесію створено, повернуто токен підключення до Signaling Server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RemoteSessionResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '429':
+          $ref: '#/components/responses/RateLimitError'
+
+  /devices/{device_id}/sms-triggers:
+    post:
+      summary: Відправка зашифрованого аварійного SMS-тригера для відновлення зв'язку
+      operationId: dispatchSmsTrigger
+      tags:
+        - EmergencyRecovery
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SmsTriggerRequest'
+      responses:
+        '202':
+          description: Команду зашифровано (AES-256-GCM) та поставлено в чергу SMS Gateway
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SmsTriggerResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '429':
+          $ref: '#/components/responses/RateLimitError'
+        '502':
+          description: Помилка зовнішнього телекомунікаційного шлюзу SMS Gateway
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    SessionStatus:
+      type: string
+      enum: [PENDING, ACTIVE, RECONNECTING, CLOSED, FAILED]
+
+    TriggerCommandType:
+      type: string
+      enum: [FORCE_RECONNECT, RESTART_SERVICE]
+
+    TriggerDeliveryStatus:
+      type: string
+      enum: [QUEUED, SENT, DELIVERED, EXPIRED]
+
+    DeviceRegistrationRequest:
+      type: object
+      required: [device_name, phone_number, fcm_token, accessibility_enabled, projection_granted]
+      properties:
+        device_name:
+          type: string
+          minLength: 2
+          maxLength: 64
+          example: "Redmi Note 9S"
+        phone_number:
+          type: string
+          pattern: '^\+[1-9]\d{7,14}$'
+          example: "+380671234567"
+        fcm_token:
+          type: string
+          minLength: 16
+          maxLength: 256
+        accessibility_enabled:
+          type: boolean
+        projection_granted:
+          type: boolean
+
+    DeviceResponse:
+      type: object
+      required: [device_id, owner_user_id, device_name, phone_number, accessibility_enabled, projection_granted, created_at]
+      properties:
+        device_id:
+          type: string
+          format: uuid
+        owner_user_id:
+          type: string
+          format: uuid
+        device_name:
+          type: string
+        phone_number:
+          type: string
+        accessibility_enabled:
+          type: boolean
+        projection_granted:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    CreateSessionRequest:
+      type: object
+      required: [device_id, preferred_mode]
+      properties:
+        device_id:
+          type: string
+          format: uuid
+        preferred_mode:
+          type: string
+          enum: [P2P_DIRECT, TURN_RELAY]
+          default: P2P_DIRECT
+
+    RemoteSessionResponse:
+      type: object
+      required: [session_id, device_id, operator_id, status, connection_mode, signaling_ws_url, started_at]
+      properties:
+        session_id:
+          type: string
+          format: uuid
+        device_id:
+          type: string
+          format: uuid
+        operator_id:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/SessionStatus'
+        connection_mode:
+          type: string
+          enum: [P2P_DIRECT, TURN_RELAY]
+        signaling_ws_url:
+          type: string
+          format: uri
+          example: "wss://signal.desnytsia.internal/ws/v1"
+        started_at:
+          type: string
+          format: date-time
+
+    SmsTriggerRequest:
+      type: object
+      required: [command_type, ttl_seconds]
+      properties:
+        command_type:
+          $ref: '#/components/schemas/TriggerCommandType'
+        ttl_seconds:
+          type: integer
+          minimum: 30
+          maximum: 600
+          default: 180
+
+    SmsTriggerResponse:
+      type: object
+      required: [trigger_id, device_id, command_type, delivery_status, retry_count, expires_at]
+      properties:
+        trigger_id:
+          type: string
+          format: uuid
+        device_id:
+          type: string
+          format: uuid
+        command_type:
+          $ref: '#/components/schemas/TriggerCommandType'
+        delivery_status:
+          $ref: '#/components/schemas/TriggerDeliveryStatus'
+        retry_count:
+          type: integer
+          minimum: 0
+        expires_at:
+          type: string
+          format: date-time
+
+    ErrorResponse:
+      type: object
+      required: [error_code, message, timestamp]
+      properties:
+        error_code:
+          type: string
+          example: "VALIDATION_FAILED"
+        message:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+
+  responses:
+    ValidationError:
+      description: Помилка валідації вхідних параметрів запиту
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    UnauthorizedError:
+      description: Відсутній або невалідний JWT-токен доступу
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFoundError:
+      description: Цільовий ресурс не знайдено
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    RateLimitError:
+      description: Перевищено ліміт запитів (Rate Limiting > 500 RPS)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
